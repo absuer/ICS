@@ -1,0 +1,42 @@
+# Git
+.git/
+.gitignore
+
+# Claude Code
+.claude/
+
+# Data (runtime, mounted as volume)
+data/
+
+# Tests
+tests/
+
+# Project artifacts (not needed at runtime)
+projects/
+
+# Docs / plans
+PLAN.md
+CODE_REVIEW.md
+AGENTS.md
+API服务使用说明.md
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+# Streamlit
+.streamlit/
+
+# IDE
+.vscode/
+.idea/
+
+# Backup
+app_restored.py
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose.yml

@@ -1,0 +1,13 @@
+services:
+  app:
+    container_name: intelligent-cs
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - .env
+    # 如果容器内部无法访问宿主机的 192.168.5.112，取消下面的注释以使用 host 网络模式:
+    # network_mode: host
