@@ -3,3 +3,21 @@ data/
 __pycache__/
 *.pyc
 .streamlit/
+
+# Temp / Office lock files
+~$*
+*.orig
+
+# Claude personal files
+.claude/
+
+# Scratch / dev scripts
+_*.py
+_*.txt
+excel_to_md.py
+fill_survey*.py
+filled_tables.txt
+react_filled.docx
+
+# Build artifacts
+=3.1.0

@@ -5,13 +5,15 @@ import os
 import sys
 import time
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import streamlit as st
 import streamlit.components.v1 as components
 from modules.file_loader import FileLoader
 from modules.vector_store import VectorStoreManager
 from modules.agent import AgentManager
 from modules.memory import MemoryManager
-from config import DEFAULT_TOP_K, RETRIEVAL_TOP_K, FINAL_TOP_K, LLM_MODEL, CHROMA_COLLECTION, UPLOAD_DIR
+from modules.survey_filler import SurveyFiller
+from config import DEFAULT_TOP_K, RETRIEVAL_TOP_K, FINAL_TOP_K, LLM_MODEL, CHROMA_COLLECTION, UPLOAD_DIR, SUPPLIER_LIST
 
 # --- Logging setup ---
 LOG_FILE = "data/app.log"
@@ -62,13 +64,9 @@ st.title("iCS · 智能客服系统")
 st.markdown(
     """
 <style>
-/* ===== Google Font Import ===== */
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap');
-
 /* ===== Global ===== */
-/* Apply custom font via inheritance — Material Icons set their own font and won't inherit */
 html, body, .stApp {
-    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
 }
 
 /* ===== Header ===== */
@@ -321,6 +319,41 @@ html, body, .stApp {
         padding: 0.4rem 0.75rem !important;
     }
 }
+
+/* ===== Field list container (scrollable) ===== */
+.field-list-container {
+    max-height: 780px;
+    overflow-y: auto;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    padding: 6px;
+    background: #FFFFFF;
+}
+
+.field-list-container .field-item {
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s;
+    margin-bottom: 2px;
+}
+
+.field-list-container .field-item:hover {
+    background: #F0F9FF;
+}
+
+.field-list-container .field-item.active {
+    background: #DBEAFE;
+}
+
+.field-list-container .field-detail {
+    padding: 8px 8px 8px 24px;
+    background: #FAFAFA;
+    border-radius: 6px;
+    margin: 2px 0 6px 0;
+    border-left: 3px solid #93C5FD;
+}
+
 </style>
 """,
     unsafe_allow_html=True,
@@ -333,21 +366,48 @@ if "file_loader" not in st.session_state:
     logger.info("=" * 50)
     logger.info("Session started - initializing modules")
     st.session_state.file_loader = FileLoader()
-if "vector_store" not in st.session_state:
+if "vector_store" not in st.session_state or "reranker" not in st.session_state:
+    if "vector_store" not in st.session_state and "reranker" not in st.session_state:
+        from modules.reranker import RerankerManager
+        def _init_vs():
+            t0 = time.time()
+            vs = VectorStoreManager(collection_name=st.session_state.current_collection)
+            logger.info("VectorStoreManager initialized in %.1fs", time.time() - t0)
+            return ("vs", vs)
+        def _init_rr():
+            t0 = time.time()
+            rr = RerankerManager()
+            logger.info("RerankerManager initialized in %.1fs", time.time() - t0)
+            return ("rr", rr)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(_init_vs), pool.submit(_init_rr)]
+            for future in as_completed(futures):
+                key, val = future.result()
+                if key == "vs":
+                    st.session_state.vector_store = val
+                elif key == "rr":
+                    st.session_state.reranker = val
+    elif "vector_store" not in st.session_state:
+        t0 = time.time()
+        st.session_state.vector_store = VectorStoreManager(
+            collection_name=st.session_state.current_collection
+        )
+        logger.info("VectorStoreManager initialized in %.1fs", time.time() - t0)
+    elif "reranker" not in st.session_state:
+        from modules.reranker import RerankerManager
+        t0 = time.time()
+        st.session_state.reranker = RerankerManager()
+        logger.info("RerankerManager initialized in %.1fs", time.time() - t0)
+
+# Cache ChromaDB metadata to avoid redundant remote calls on every rerun
+if "kb_collections_cache" not in st.session_state:
     t0 = time.time()
-    st.session_state.vector_store = VectorStoreManager(
-        collection_name=st.session_state.current_collection
-    )
-    logger.info(
-        "VectorStoreManager initialized in %.1fs (collection: %s)",
-        time.time() - t0,
-        st.session_state.current_collection,
-    )
-if "reranker" not in st.session_state:
-    from modules.reranker import RerankerManager
-    t0 = time.time()
-    st.session_state.reranker = RerankerManager()
-    logger.info("RerankerManager initialized in %.1fs", time.time() - t0)
+    st.session_state.kb_collections_cache = st.session_state.vector_store.list_collections()
+    logger.info("list_collections() cached in %.3fs", time.time() - t0)
+if "kb_count_cache" not in st.session_state:
+    st.session_state.kb_count_cache = st.session_state.vector_store.count()
+if "kb_files_cache" not in st.session_state:
+    st.session_state.kb_files_cache = []
 if "settings_retrieval_k" not in st.session_state:
     st.session_state.settings_retrieval_k = RETRIEVAL_TOP_K
 if "settings_final_k" not in st.session_state:
@@ -372,13 +432,183 @@ if "memory" not in st.session_state:
     logger.info("MemoryManager initialized")
 if "uploaded_files" not in st.session_state:
     st.session_state.uploaded_files = []
-    # Restore file list from persisted vector store (survives page refresh)
-    existing = getattr(st.session_state.vector_store, "get_source_files", lambda: [])()
+    # 一次同步调用，同时恢复文件列表和填充缓存
+    existing = st.session_state.vector_store.get_source_files() or []
+    st.session_state.kb_files_cache = existing
     for fname in existing:
         st.session_state.uploaded_files.append(f"{fname}_0")
 if "messages" not in st.session_state:
     st.session_state.messages = [{"role": "assistant", "content": GREETING}]
 
+if "show_survey" not in st.session_state:
+    st.session_state.show_survey = False
+if "filled_path" not in st.session_state:
+    st.session_state.filled_path = None
+if "filled_name" not in st.session_state:
+    st.session_state.filled_name = None
+if "filling" not in st.session_state:
+    st.session_state.filling = False
+
+if "editor_data" not in st.session_state:
+    st.session_state.editor_data = None
+if "editor_analyzing" not in st.session_state:
+    st.session_state.editor_analyzing = False
+if "editor_final_path" not in st.session_state:
+    st.session_state.editor_final_path = None
+if "editor_ai_results" not in st.session_state:
+    st.session_state.editor_ai_results = []
+
+
+def render_full_screen_editor():
+    """Full-screen OnlyOffice editor with field list on the right."""
+    from modules.survey_editor import SurveyEditor
+    from modules.onlyoffice_server import ensure_server, save_for_editing, get_edited_path
+    import streamlit.components.v1 as components
+    server_url = ensure_server()
+    col_top1, col_top2 = st.columns([6, 1])
+    with col_top1:
+        st.title("Survey Editor - OnlyOffice")
+    with col_top2:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("Exit Fullscreen", use_container_width=True, key="full_editor_exit"):
+            del st.query_params["mode"]
+            st.rerun()
+    editor = SurveyEditor(st.session_state.vector_store)
+    col_f1, col_f2, col_f3 = st.columns([5, 3, 2])
+    with col_f1:
+        survey_file = st.file_uploader("Upload Survey", type=["docx", "xlsx", "xls"],
+                                       key="full_editor_uploader",
+                                       help="Supports .docx / .xlsx / .xls")
+    with col_f2:
+        supplier = st.selectbox("Supplier", SUPPLIER_LIST, key="full_editor_supplier")
+    with col_f3:
+        editor_data = st.session_state.get("editor_data")
+        if survey_file and not editor_data and not st.session_state.get("editor_analyzing", False):
+            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button("Load & Analyze", type="primary", use_container_width=True, key="full_load_analyze"):
+                st.session_state.editor_analyzing = True
+                st.session_state.editor_data = None
+                st.rerun()
+    if st.session_state.get("editor_analyzing", False) and survey_file:
+        import tempfile
+        tmp_path = None
+        try:
+            ext = os.path.splitext(survey_file.name)[1].lstrip(".")
+            suffix = "." + ext
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(survey_file.getvalue())
+                tmp_path = tmp.name
+            file_type = "docx"
+            if ext in ("xls", "xlsx"):
+                file_type = ext
+            with st.spinner("Analyzing document..."):
+                result = editor.load_and_analyze(tmp_path, file_type, supplier=supplier)
+                st.session_state.editor_data = result
+                st.session_state.editor_ai_results = []
+                st.session_state.editor_final_path = None
+                st.session_state.editor_processing_done = False
+                st.session_state.editor_analyzing = False
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            st.rerun()
+        except Exception as _e:
+            st.error("Load failed: " + str(_e))
+            st.session_state.editor_analyzing = False
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+    if st.session_state.get("editor_data"):
+        editor_data = st.session_state.editor_data
+        fields = editor_data["fields"]
+        kb_results = editor_data["kb_results"]
+        stored_name = editor_data.get("stored_name", "")
+        col_left, col_right = st.columns([6, 4])
+        with col_left:
+            st.caption("OnlyOffice Editor")
+            if editor_data.get("html"):
+                components.html(editor_data["html"], height=780, scrolling=False)
+        with col_right:
+            if not st.session_state.get("editor_processing_done", False):
+                with st.spinner("Processing document..."):
+                    import time as _time
+                    _time.sleep(0.3)
+                st.session_state.editor_processing_done = True
+                st.rerun()
+            col_a, col_b = st.columns(2)
+            with col_a:
+                if st.button("AI Fill All", use_container_width=True, key="full_ai_fill_all"):
+                    with st.spinner("AI filling..."):
+                        ai_results = editor.ai_fill_all(fields, supplier=supplier)
+                        st.session_state.editor_ai_results = ai_results
+                    st.rerun()
+            with col_b:
+                edited_path = get_edited_path(stored_name) if stored_name else ""
+                if stored_name and os.path.exists(edited_path):
+                    with open(edited_path, "rb") as fh:
+                        ct = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        if not edited_path.endswith(".docx"):
+                            ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        disp_name = os.path.basename(edited_path)
+                        if "_" in disp_name:
+                            disp_name = disp_name.split("_", 1)[1]
+                        st.download_button("Download Edited File", fh, file_name=disp_name,
+                                           mime=ct, use_container_width=True, key="full_download_final")
+                else:
+                    st.button("Save in Editor First", use_container_width=True, disabled=True,
+                              key="full_save_reminder")
+            st.divider()
+            search_query = st.text_input("Search Fields", placeholder="Filter by name...",
+                                         key="full_field_search")
+            display_fields = fields
+            if search_query:
+                display_fields = [f for f in fields
+                                  if search_query.lower() in f.get("label", "").lower()
+                                  or search_query.lower() in f.get("pos", "").lower()]
+            st.subheader("Fields (" + str(len(display_fields)) + "/" + str(len(fields)) + ")")
+            for i, field in enumerate(display_fields):
+                pos = field.get("pos", "")
+                label = field.get("label", pos)
+                field_key = "full_field_expanded_" + pos
+                is_selected = st.session_state.get(field_key, i < 1)
+                btn_label = ("* " if is_selected else "  ") + label
+                if st.button(btn_label, key="full_sel_" + pos):
+                    st.session_state[field_key] = not is_selected
+                    st.rerun()
+                if is_selected:
+                    with st.expander(label, expanded=True):
+                        if field.get("context"):
+                            st.code(field["context"])
+                        if pos in kb_results:
+                            st.markdown("**KB Results:**")
+                            for j, doc in enumerate(kb_results[pos][:3]):
+                                col_k1, col_k2 = st.columns([6, 4])
+                                with col_k1:
+                                    snippet = doc["content"][:200]
+                                    if len(doc["content"]) > 200:
+                                        snippet += "..."
+                                    st.markdown('<div style="font-size:13px;">' + snippet + '</div>',
+                                                unsafe_allow_html=True)
+                                with col_k2:
+                                    if st.button("Use", key="full_rep_" + pos + "_" + str(j),
+                                                 use_container_width=True):
+                                        st.info("Suggested: " + doc["content"][:200])
+                        if st.button("AI Fill This Field", key="full_ai_" + pos, use_container_width=True):
+                            with st.spinner("Filling " + label + "..."):
+                                ai_val = editor.ai_fill_field(field, supplier=supplier)
+                                if ai_val:
+                                    st.session_state.editor_ai_results.append({
+                                        "pos": pos, "text": ai_val, "original": "",
+                                        "edited": True, "formats": {}
+                                    })
+                                    st.toast("Filled: " + label)
+                            st.rerun()
+
+# ── Full-screen mode detection ──
+if st.query_params.get("mode") == "full_editor":
+    render_full_screen_editor()
+    st.stop()
 # --- Sidebar ---
 with st.sidebar:
     if st.button("+ 新建对话", use_container_width=True):
@@ -388,7 +618,7 @@ with st.sidebar:
     st.header("知识库管理")
 
     # List existing collections and let user choose
-    available_cols = st.session_state.vector_store.list_collections()
+    available_cols = st.session_state.kb_collections_cache
     if not available_cols:
         available_cols = [CHROMA_COLLECTION]
         st.session_state.vector_store.create_collection(CHROMA_COLLECTION)
@@ -460,6 +690,10 @@ with st.sidebar:
             use_reranker=st.session_state.settings_use_reranker,
         )
                         st.session_state.uploaded_files = []
+                        st.session_state.kb_count_cache = 0
+                        st.session_state.kb_files_cache = []
+                        # Refresh collections cache
+                        st.session_state.kb_collections_cache = st.session_state.vector_store.list_collections()
                         reset_chat()
                         if sanitized != name:
                             st.success(f"知识库已创建（内部名称: `{sanitized}`）")
@@ -481,8 +715,11 @@ with st.sidebar:
                 st.session_state.vector_store.delete_collection(col_name)
                 logger.info("Deleted collection: %s", col_name)
                 st.session_state.current_collection = CHROMA_COLLECTION
-                if CHROMA_COLLECTION not in st.session_state.vector_store.list_collections():
+                # Refresh collections cache
+                st.session_state.kb_collections_cache = st.session_state.vector_store.list_collections()
+                if CHROMA_COLLECTION not in st.session_state.kb_collections_cache:
                     st.session_state.vector_store.create_collection(CHROMA_COLLECTION)
+                    st.session_state.kb_collections_cache = st.session_state.vector_store.list_collections()
                 st.session_state.vector_store.switch_collection(CHROMA_COLLECTION)
                 st.session_state.agent = AgentManager(
             st.session_state.vector_store,
@@ -492,9 +729,11 @@ with st.sidebar:
             llm_model=st.session_state.settings_llm_model,
             use_reranker=st.session_state.settings_use_reranker,
         )
+                # Refresh caches after deleting collection
+                st.session_state.kb_count_cache = st.session_state.vector_store.count()
+                st.session_state.kb_files_cache = st.session_state.vector_store.get_source_files() or []
                 st.session_state.uploaded_files = []
-                existing = st.session_state.vector_store.get_source_files()
-                for fname in existing:
+                for fname in st.session_state.kb_files_cache:
                     st.session_state.uploaded_files.append(f"{fname}_0")
                 reset_chat()
                 st.success(f"知识库 `{col_name}` 已删除，已切换回默认知识库")
@@ -511,9 +750,9 @@ with st.sidebar:
     uploaded_files = st.file_uploader(
         "拖拽或点击上传文件",
         accept_multiple_files=True,
-        type=["pdf", "docx", "txt", "md", "csv", "html", "htm", "png", "jpg", "jpeg"],
+        type=["pdf", "docx", "txt", "md", "csv", "xlsx", "xls", "html", "htm", "png", "jpg", "jpeg"],
         key=uploader_key,
-        help="支持 PDF、Word、TXT、Markdown、CSV、HTML、图片",
+        help="支持 PDF、Word、TXT、Markdown、CSV、Excel、HTML、图片",
     )
 
     if uploaded_files:
@@ -526,9 +765,14 @@ with st.sidebar:
             file_key = f"{f.name}_{f.size}"
             if file_key not in st.session_state.uploaded_files:
                 # Check if filename already exists in knowledge base
-                existing_sources = st.session_state.vector_store.get_source_files()
-                if f.name in existing_sources:
+                if f.name in st.session_state.kb_files_cache:
                     st.warning(f"文件 `{f.name}` 已存在于知识库中，已跳过上传。如需更新，请先删除旧文件。")
+                    continue
+                # 兜底检查：缓存尚未加载完成时，直连远程确认
+                _existing = st.session_state.vector_store.get_source_files()
+                if f.name in _existing:
+                    st.warning(f"文件 `{f.name}` 已存在于知识库中，已跳过上传。如需更新，请先删除旧文件。")
+                    st.session_state.kb_files_cache = _existing
                     continue
                 logger.info(f"New file: {f.name} ({f.size} bytes, type={f.type})")
                 with st.spinner(f"Processing: {f.name}..."):
@@ -537,6 +781,9 @@ with st.sidebar:
                     docs = st.session_state.file_loader.load_file(file_path, original_name=f.name)
                     st.session_state.vector_store.add_documents(docs)
                     st.session_state.uploaded_files.append(file_key)
+                    # Refresh caches after upload
+                    st.session_state.kb_count_cache = st.session_state.vector_store.count()
+                    st.session_state.kb_files_cache = st.session_state.vector_store.get_source_files() or []
                     elapsed = time.time() - t0
                     logger.info(f"OK {f.name} -> {len(docs)} chunks, {elapsed:.1f}s, "
                                 f"total docs in store: {st.session_state.vector_store.count()}")
@@ -578,6 +825,9 @@ with st.sidebar:
                             except OSError as e:
                                 logger.warning("Failed to remove disk file %s: %s", disk_path, e)
                     st.session_state.uploaded_files.remove(fk)
+                # Refresh caches after deletion
+                st.session_state.kb_count_cache = st.session_state.vector_store.count()
+                st.session_state.kb_files_cache = st.session_state.vector_store.get_source_files() or []
                 reset_chat()
                 st.rerun()
 
@@ -585,6 +835,8 @@ with st.sidebar:
         logger.info("Clearing all files and resetting session")
         st.session_state.vector_store.clear()
         st.session_state.uploaded_files = []
+        st.session_state.kb_count_cache = 0
+        st.session_state.kb_files_cache = []
         reset_chat()
         st.rerun()
 
@@ -649,7 +901,7 @@ with st.sidebar:
             )
             st.toast("设置已更新")
 
-    doc_count = st.session_state.vector_store.count()
+    doc_count = st.session_state.kb_count_cache
     st.info(
         "知识库: `%s`  |  文件: %d  |  向量记录: %d"
         % (st.session_state.current_collection, len(st.session_state.uploaded_files), doc_count)
@@ -657,63 +909,64 @@ with st.sidebar:
 
 # --- Main chat area ---
 
-# Inject a script that adds copy buttons to all user message bubbles
-components.html(
-    """
-<script>
-(function() {
-    const POLL_MS = 600;
-    const MAX_TRIES = 60;
-    let tries = 0;
-    const interval = setInterval(function() {
-        tries++;
-        // Find all user message markers added via st.markdown
-        const markers = parent.document.querySelectorAll('.__ics_user_msg');
-        markers.forEach(function(marker) {
-            const msgContainer = marker.closest('[data-testid="stChatMessage"]');
-            if (!msgContainer || msgContainer.querySelector('.__ics_copy_btn')) return;
-            const btn = parent.document.createElement('button');
-            btn.className = '__ics_copy_btn';
-            btn.textContent = 'Copy';
-            btn.title = '复制';
-            btn.style.cssText =
-                'position:absolute;right:6px;bottom:4px;' +
-                'border:1px solid #E2E8F0;background:#FFFFFF;cursor:pointer;' +
-                'font-size:11px;font-weight:500;color:#64748B;padding:2px 10px;border-radius:6px;' +
-                'transition:all .2s ease;';
-            btn.onmouseenter = function() { btn.style.color = '#0369A1'; btn.style.borderColor = '#0369A1'; btn.style.background = '#F0F9FF'; };
-            btn.onmouseleave = function() { btn.style.color = '#64748B'; btn.style.borderColor = '#E2E8F0'; btn.style.background = '#FFFFFF'; };
-            btn.onclick = function(e) {
-                e.preventDefault();
-                e.stopPropagation();
-                const text = marker.getAttribute('data-text') || '';
-                if (!text) return;
-                navigator.clipboard.writeText(text).then(function() {
-                    btn.textContent = 'Copied!';
-                    btn.style.color = '#059669';
-                    btn.style.borderColor = '#A7F3D0';
-                    btn.style.background = '#ECFDF5';
-                    setTimeout(function() {
-                        btn.textContent = 'Copy';
-                        btn.style.color = '#64748B';
-                        btn.style.borderColor = '#E2E8F0';
-                        btn.style.background = '#FFFFFF';
-                    }, 1500);
-                }).catch(function() {
-                    btn.textContent = 'Error';
-                    setTimeout(function() { btn.textContent = 'Copy'; }, 1500);
-                });
-            };
-            msgContainer.style.position = 'relative';
-            msgContainer.appendChild(btn);
-        });
-        if (tries >= MAX_TRIES) clearInterval(interval);
-    }, POLL_MS);
-})();
-</script>
-""",
-    height=0,
-)
+# Inject a script that adds copy buttons — run once per session only
+if "_copy_btn_injected" not in st.session_state:
+    st.session_state._copy_btn_injected = True
+    components.html(
+        """
+    <script>
+    (function() {
+        const POLL_MS = 600;
+        const MAX_TRIES = 60;
+        let tries = 0;
+        const interval = setInterval(function() {
+            tries++;
+            const markers = parent.document.querySelectorAll('.__ics_user_msg');
+            markers.forEach(function(marker) {
+                const msgContainer = marker.closest('[data-testid="stChatMessage"]');
+                if (!msgContainer || msgContainer.querySelector('.__ics_copy_btn')) return;
+                const btn = parent.document.createElement('button');
+                btn.className = '__ics_copy_btn';
+                btn.textContent = 'Copy';
+                btn.title = '复制';
+                btn.style.cssText =
+                    'position:absolute;right:6px;bottom:4px;' +
+                    'border:1px solid #E2E8F0;background:#FFFFFF;cursor:pointer;' +
+                    'font-size:11px;font-weight:500;color:#64748B;padding:2px 10px;border-radius:6px;' +
+                    'transition:all .2s ease;';
+                btn.onmouseenter = function() { btn.style.color = '#0369A1'; btn.style.borderColor = '#0369A1'; btn.style.background = '#F0F9FF'; };
+                btn.onmouseleave = function() { btn.style.color = '#64748B'; btn.style.borderColor = '#E2E8F0'; btn.style.background = '#FFFFFF'; };
+                btn.onclick = function(e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const text = marker.getAttribute('data-text') || '';
+                    if (!text) return;
+                    navigator.clipboard.writeText(text).then(function() {
+                        btn.textContent = 'Copied!';
+                        btn.style.color = '#059669';
+                        btn.style.borderColor = '#A7F3D0';
+                        btn.style.background = '#ECFDF5';
+                        setTimeout(function() {
+                            btn.textContent = 'Copy';
+                            btn.style.color = '#64748B';
+                            btn.style.borderColor = '#E2E8F0';
+                            btn.style.background = '#FFFFFF';
+                        }, 1500);
+                    }).catch(function() {
+                        btn.textContent = 'Error';
+                        setTimeout(function() { btn.textContent = 'Copy'; }, 1500);
+                    });
+                };
+                msgContainer.style.position = 'relative';
+                msgContainer.appendChild(btn);
+            });
+            if (tries >= MAX_TRIES) clearInterval(interval);
+        }, POLL_MS);
+    })();
+    </script>
+    """,
+        height=0,
+    )
 
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
@@ -726,6 +979,21 @@ for msg in st.session_state.messages:
             )
         else:
             st.markdown(msg["content"])
+
+
+# --- Interactive Survey Editor ---
+col_s1, col_s2, col_s3 = st.columns([8, 1, 1])
+with col_s2:
+    if st.button("Survey Editor", use_container_width=True,
+                 key="toggle_editor", help="Open full-screen OnlyOffice editor for surveys"):
+        st.query_params["mode"] = "full_editor"
+        st.rerun()
+
+with col_s3:
+    if st.button("Fullscreen", use_container_width=True,
+                 key="goto_full_editor", help="Switch to fullscreen editor mode"):
+        st.query_params["mode"] = "full_editor"
+        st.rerun()
 
 if prompt := st.chat_input("请输入您的问题..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
@@ -761,18 +1029,6 @@ if prompt := st.chat_input("请输入您的问题..."):
             logger.info(f"Response: {len(full_response)} chars, "
                         f"{chunk_count} streaming chunks, {elapsed:.1f}s total")
 
-            retrieved = getattr(st.session_state.agent, "last_retrieved_docs", [])
-            if retrieved:
-                with st.expander("检索到的源内容", expanded=False):
-                    for i, doc in enumerate(retrieved, 1):
-                        src = doc.metadata.get("source", "unknown")
-                        page = doc.metadata.get("page", "")
-                        page_label = f" - Page {page}" if page else ""
-                        st.caption(f"Source {i}: {src}{page_label}")
-                        st.text(doc.page_content[:1000])
-                        if i < len(retrieved):
-                            st.divider()
-
             st.session_state.memory.save_context(
                 {"input": prompt},
                 {"output": full_response},
@@ -787,3 +1043,6 @@ if prompt := st.chat_input("请输入您的问题..."):
             error_msg = f"处理出错: {str(e)}"
             st.error(error_msg)
             st.session_state.messages.append({"role": "assistant", "content": error_msg})
+
+
+

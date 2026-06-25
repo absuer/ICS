@@ -23,35 +23,48 @@ pip install -r requirements.txt
 
 ## Architecture
 
-This is a **RAG-powered intelligent customer service system (智能客服系统)** built with Streamlit + LangChain/LangGraph + ChromaDB.
+This is a **RAG-powered intelligent customer service system (智能客服系统)** built with Streamlit + LangChain/LangGraph + remote ChromaDB.
 
 ### Data flow
 
 ```
-User uploads file → FileLoader (parse + chunk) → VectorStoreManager (Chroma + HuggingFace embeddings)
+User uploads file → FileLoader (parse + chunk) → VectorStoreManager (remote ChromaDB + remote bge-m3 embeddings)
                                                                           ↓
 User asks question → AgentManager (LangGraph ReAct agent) ←── retriever tool (search Chroma)
-                                              ↓                        ↓
-                                         web_search tool (DuckDuckGo fallback)
+                                              ↓
+                                         RerankerManager (two-stage: coarse recall → Cross-Encoder re-rank)
                                               ↓
                                          MemoryManager (buffer window) ←→ Streamlit session_state
 ```
 
 ### Key components
 
-- **`app.py`** — Streamlit UI. Manages uploads, chat display, and session state. Uploaded files are tracked by `f"{name}_{size}"` key to prevent duplicates. Logs go to `data/app.log` and are viewable in the sidebar.
-- **`config.py`** — All configuration from env vars. Uses `python-dotenv` to load `.env`. The LLM base URL points to DeepSeek's **OpenAI-compatible endpoint** (`/v1`), not Anthropic's native API.
-- **`modules/file_loader.py`** — `FileLoader` handles 7 formats (PDF, DOCX, TXT, MD, CSV, HTML, images via OCR). Uses `RecursiveCharacterTextSplitter` with Chinese-aware separators (`\n\n`, `\n`, `。`, `.`, ` `). Adds `source`, `file_type`, `chunk_index`, `upload_time` metadata to every chunk.
-- **`modules/vector_store.py`** — `VectorStoreManager` wraps ChromaDB with `HuggingFaceEmbeddings` (`paraphrase-multilingual-MiniLM-L12-v2`) running locally on CPU. Uses **lazy initialization**: the Chroma client is only created on first access via `self.store` property. Always call `store.close()` in tests to release resources.
-- **`modules/agent.py`** — `AgentManager` creates a LangGraph ReAct agent via `create_react_agent`. The LLM is `ChatOpenAI` (not Anthropic SDK) pointed at DeepSeek's `/v1` endpoint. Two tools: `retriever` (document search, used first) and `web_search` (DuckDuckGo, used as fallback). System prompt is in Chinese. `stream_chat()` streams in `"values"` mode, yielding the full response text each time the AI message updates.
+- **`app.py`** — Streamlit UI. Manages uploads, chat display, multiple knowledge base collections, and session state. Supports 10 file types (PDF, DOCX, TXT, MD, CSV, Excel, HTML, PNG/JPG). Has a toggleable "填写调查表" section that auto-fills DOCX/XLSX surveys from the knowledge base. Uploaded files tracked by `f"{name}_{size}"` key. Logs go to `data/app.log` and are viewable in app.log file.
+
+- **`config.py`** — All configuration from env vars. Uses `python-dotenv` to load `.env`. The LLM, embedding service, ChromaDB, and reranker are all **separate remote services** on LAN addresses (`192.168.5.112`). Uses `OpenAI` client protocol (not Anthropic SDK) for all three. Contains retrieval tuning knobs (CHUNK_SIZE, RETRIEVAL_TOP_K, FINAL_TOP_K, DEFAULT_TOP_K).
+
+- **`modules/vector_store.py`** — `VectorStoreManager` wraps **remote ChromaDB** (`chromadb.HttpClient` with token auth) + **remote bge-m3 embeddings** (`OpenAI` client at `192.168.5.112:1236/v1`). Supports runtime collection switching via `switch_collection()` with lazy Chroma store initialization. Collection names for Chinese input are sanitized with MD5 hashing. `search_with_rerank()` does two-stage retrieval (coarse recall → rerank). No local file locks to worry about.
+
+- **`modules/file_loader.py`** — `FileLoader` handles 10 formats with auto-detection. Uses `RecursiveCharacterTextSplitter` with Chinese-aware separators (`\n\n`, `\n`, `。`, `.`, ` `). CSV loader chains encodings (UTF-8 → GBK → GB18030 → latin-1) for robustness. Excel loader renders each row as a key-value Document. Adds `source`, `file_type`, `chunk_index`, `upload_time` metadata to every chunk.
+
+- **`modules/agent.py`** — `AgentManager` creates a LangGraph ReAct agent via `create_react_agent`. LLM is `ChatOpenAI` (OpenAI-compatible) pointed at `192.168.5.112:1235/v1`. **One tool**: `retriever` (no web_search tool). System prompt is in Chinese. `stream_chat()` uses `stream_mode="messages"` with `AIMessageChunk` for incremental rendering. The `build_retriever_tool()` closure captures retrieval parameters (reranker instance, K values) at agent creation time. The `retriever` tool populates `last_retrieved_docs` for UI display of source documents.
+
+- **`modules/reranker.py`** — `RerankerManager` for Cross-Encoder re-ranking. Supports two modes (`RERANKER_MODE`): `"remote"` (HTTP POST to `192.168.5.112:1237/v1`) or `"local"` (in-process `FlagEmbedding.FlagReranker` with optional GPU/FP16). Falls back gracefully to raw top-K on remote failure.
+
+- **`modules/survey_filler.py`** — Auto-fills DOCX/XLSX survey forms from knowledge base content. Pipeline: `DocumentConverter` (extracts anchored text with position keys like `[p3]`, `[t0_r1_c2]`) → `LLMFieldDetector` (LLM identifies fillable fields) → parallel LLM calls (ThreadPoolExecutor) to fill each field. Uses `ChatOpenAI` for field detection and filling. Exposed in app.py sidebar.
+
 - **`modules/memory.py`** — Thin wrapper around `ConversationBufferWindowMemory` (default `k=4`). Stores conversation turns in Streamlit session state.
+
+### Configuration (.env)
+
+Required env vars (see `config.py` for all defaults):
+- `LLM_API_KEY`, `LLM_BASE_URL` (e.g. `http://192.168.5.112:1235/v1`), `LLM_MODEL` — Qwen/DeepSeek via OpenAI-compatible endpoint
+- `CHROMA_HOST`, `CHROMA_PORT`, `CHROMA_TOKEN`, `CHROMA_COLLECTION` — remote ChromaDB with token auth
+- `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` — remote bge-m3 embedding service
+- `RERANKER_MODE`, `RERANKER_BASE_URL` — reranker mode and endpoint
+
+All three services (LLM, embeddings, reranker) run on `192.168.5.112` but on different ports (1235/1236/1237). ChromaDB is on `192.168.5.112:8000` with token auth. The protocol is always **OpenAI-compatible** (`ChatOpenAI` / `openai.OpenAI`), never Anthropic SDK.
 
 ### Tests
 
-Tests in `tests/` use `pytest` and create temporary directories with `tempfile.TemporaryDirectory` for isolation. Vector stores in tests must call `store.close()` in a `finally` block to release ChromaDB file locks. The e2e test (`test_e2e.py`) validates the full pipeline: file load → vector store → search → agent creation → memory.
-
-### Config notes
-
-- `.env` is gitignored. The app requires `ANTHROPIC_AUTH_TOKEN` (the API key), `ANTHROPIC_BASE_URL`, and `ANTHROPIC_MODEL` env vars to be set.
-- Despite the `ANTHROPIC_` prefix, the actual protocol is OpenAI-compatible — `ChatOpenAI` talks to the `/v1` endpoint of DeepSeek.
-- ChromaDB persists to `data/chroma_db/`. Uploaded files are saved to `data/uploads/`. Both directories are gitignored.
+Tests in `tests/` use pytest. Some tests (suffixed `_live` or `_integration`) require live remote services (ChromaDB, LLM endpoint) and may fail if services are unreachable.

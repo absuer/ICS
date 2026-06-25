@@ -86,6 +86,8 @@ class VectorStoreManager:
                     "chromadb.auth.token_authn.TokenAuthClientProvider"
                 ),
                 chroma_client_auth_credentials=CHROMA_TOKEN,
+                chroma_server_heartbeat=30,
+                chroma_server_http_timeout=10,
             ),
         )
         self.embeddings = _BgeM3Embeddings()

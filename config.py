@@ -56,3 +56,21 @@ RERANKER_USE_FP16 = os.getenv("RERANKER_USE_FP16", "true").lower() == "true"
 # 两阶段检索参数
 RETRIEVAL_TOP_K = int(os.getenv("RETRIEVAL_TOP_K", "30"))   # 粗召回数量
 FINAL_TOP_K = int(os.getenv("FINAL_TOP_K", "10"))           # 精排后保留数量
+
+# ===== Survey filler =====
+FILLED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "filled")
+os.makedirs(FILLED_DIR, exist_ok=True)
+
+FILL_KB_TOP_K = int(os.getenv("FILL_KB_TOP_K", "5"))
+FILL_MAX_WORKERS = int(os.getenv("FILL_MAX_WORKERS", "4"))  # ThreadPoolExecutor workers
+
+LLM_FIELD_DETECTION_TIMEOUT = int(os.getenv("LLM_FIELD_DETECTION_TIMEOUT", "300"))
+LLM_FIELD_DETECTION_MAX_CHARS = int(os.getenv("LLM_FIELD_DETECTION_MAX_CHARS", "16000"))
+
+# 供应商列表
+SUPPLIER_LIST = [
+    s.strip() for s in os.getenv(
+        "SUPPLIER_LIST",
+        "南通海一电子有限公司,南通海星电子股份有限公司,四川中雅科技有限公司,宁夏海力电子有限公司"
+    ).split(",") if s.strip()
+]

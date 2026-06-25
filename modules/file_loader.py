@@ -11,6 +11,7 @@ SUPPORTED_TYPES = {
     "docx": "Docx2txtLoader",
     "txt": "TextLoader",
     "csv": "CSVLoader",
+    "excel": "ExcelLoader",
     "markdown": "UnstructuredMarkdownLoader",
     "html": "WebBaseLoader",
     "image": "OCRLoader",
@@ -26,6 +27,8 @@ def detect_file_type(file_path: str) -> Optional[str]:
         ".txt": "txt",
         ".md": "markdown",
         ".csv": "csv",
+        ".xlsx": "excel",
+        ".xls": "excel",
         ".html": "html",
         ".htm": "html",
         ".png": "image",
@@ -86,9 +89,10 @@ class FileLoader:
             return loader.load()
 
         elif file_type == "csv":
-            from langchain_community.document_loaders import CSVLoader
-            loader = CSVLoader(file_path, encoding="utf-8")
-            return loader.load()
+            return self._load_csv(file_path)
+
+        elif file_type == "excel":
+            return self._load_excel(file_path)
 
         elif file_type == "markdown":
             from langchain_community.document_loaders import UnstructuredMarkdownLoader
@@ -104,6 +108,167 @@ class FileLoader:
             return self._ocr_image(file_path)
 
         raise ValueError(f"Unsupported file type: {file_type}")
+
+    def _load_csv(self, file_path: str) -> List[Document]:
+        """Load CSV with encoding auto-detection.
+
+        Tries a chain of common encodings so Chinese CSV files (often GBK-
+        encoded on Windows) load without manual re-encoding.
+        """
+        from langchain_community.document_loaders import CSVLoader
+
+        # Ordered by likelihood: UTF-8 first, then Chinese encodings, then
+        # latin-1 as a universal fallback that never throws.
+        encodings = [
+            "utf-8-sig",
+            "utf-8",
+            "gbk",
+            "gb18030",
+            "latin-1",   # last resort — never fails
+        ]
+
+        last_error = None
+        for enc in encodings:
+            try:
+                loader = CSVLoader(
+                    file_path,
+                    encoding=enc,
+                    # CSVLoader passes kwargs to csv.reader; use
+                    # csv_kwargs via autodetect_encoding=False to
+                    # prevent it from overriding our encoding guess.
+                    autodetect_encoding=False,
+                )
+                docs = loader.load()
+                if docs:
+                    return docs
+            except Exception as e:
+                last_error = e
+                continue
+
+        raise RuntimeError(
+            f"Failed to load CSV {file_path}. Last error: {last_error}"
+        ) from last_error
+
+    def _load_excel(self, file_path: str) -> List[Document]:
+        """Load Excel file (.xlsx via openpyxl, .xls via xlrd).
+
+        The first row is treated as column headers. Each subsequent data row
+        becomes one Document. Empty rows are skipped. Multi-sheet workbooks
+        are supported — sheet name and row index are stored in metadata.
+        """
+        ext = os.path.splitext(file_path)[1].lower()
+
+        if ext == ".xls":
+            return self._load_xls(file_path)
+        else:
+            return self._load_xlsx(file_path)
+
+    def _load_xlsx(self, file_path: str) -> List[Document]:
+        """Load .xlsx file using openpyxl."""
+        try:
+            import openpyxl
+        except ImportError:
+            raise ImportError(
+                "openpyxl 未安装，无法读取 .xlsx 文件。请运行: pip install openpyxl"
+            )
+
+        docs: List[Document] = []
+        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            headers = self._read_excel_headers(ws)
+
+            for row_idx, row in enumerate(
+                ws.iter_rows(min_row=2, values_only=True), start=2
+            ):
+                doc = self._row_to_document(row, headers, file_path, sheet_name, row_idx)
+                if doc:
+                    docs.append(doc)
+
+        wb.close()
+        return docs
+
+    def _load_xls(self, file_path: str) -> List[Document]:
+        """Load .xls file using xlrd."""
+        try:
+            import xlrd
+        except ImportError:
+            raise ImportError(
+                "xlrd 未安装，无法读取 .xls 文件。请运行: pip install xlrd"
+            )
+
+        docs: List[Document] = []
+        wb = xlrd.open_workbook(file_path)
+
+        for sheet_name in wb.sheet_names():
+            ws = wb.sheet_by_name(sheet_name)
+            if ws.nrows == 0:
+                continue
+
+            # Read headers from row 0
+            headers = [str(ws.cell_value(0, c)).strip() if ws.cell_value(0, c) != "" else ""
+                       for c in range(ws.ncols)]
+
+            for row_idx in range(1, ws.nrows):
+                values = [ws.cell_value(row_idx, c) for c in range(ws.ncols)]
+                doc = self._row_to_document(values, headers, file_path, sheet_name, row_idx + 1)
+                if doc:
+                    docs.append(doc)
+
+        return docs
+
+    @staticmethod
+    def _read_excel_headers(ws) -> List[str]:
+        """Read header row from an openpyxl worksheet."""
+        headers: List[str] = []
+        for cell in ws[1]:
+            if cell.value is not None:
+                headers.append(str(cell.value).strip())
+            else:
+                headers.append("")
+        return headers
+
+    def _row_to_document(
+        self, values: list, headers: List[str],
+        file_path: str, sheet_name: str, row_idx: int,
+    ) -> Optional[Document]:
+        """Convert a row of values to a Document, skipping empty rows."""
+        if all(
+            v is None
+            or (isinstance(v, str) and not v.strip())
+            or (isinstance(v, float) and v == 0.0 and not str(v).strip())
+            for v in values
+        ):
+            # Check if truly empty (numeric 0 is valid data, not empty)
+            if all(
+                v is None
+                or (isinstance(v, str) and not v.strip())
+                for v in values
+            ):
+                return None
+
+        parts: List[str] = []
+        for col_idx, value in enumerate(values):
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            if col_idx < len(headers) and headers[col_idx]:
+                parts.append(f"{headers[col_idx]}: {value}")
+            else:
+                parts.append(f"列{col_idx + 1}: {value}")
+
+        if not parts:
+            return None
+
+        content = "\n".join(parts)
+        return Document(
+            page_content=content,
+            metadata={
+                "source": os.path.basename(file_path),
+                "sheet": sheet_name,
+                "row": row_idx,
+            },
+        )
 
     def _ocr_image(self, file_path: str) -> List[Document]:
         """Extract text from image using pytesseract OCR."""
